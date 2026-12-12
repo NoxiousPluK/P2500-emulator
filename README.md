@@ -201,6 +201,7 @@ what `make test` uses. `P2500_CONFIG=PATH` uses a file of your choosing.
 | `--ui-type FRAME:TEXT` | type into whichever panel widget has focus |
 | `--resize [FRAME:]WxH` | resize the window at a specific frame |
 | `--break ADDR` / `--watch ADDR` / `--watch-break ADDR` | stop / trace / stop-on-change |
+| `--serial-out PATH` \| `-` | attach a device to the serial/printer port |
 | `--symbols FILE` \| `auto` | load names from a symbol file (repeatable), or match the running build — see [Symbol files](#symbol-files) |
 | `--verbose-io` | arm every device's diagnostic log output |
 | `--help` | print the flag list and exit |
@@ -398,6 +399,7 @@ scripted runs, probing, and disk-image inspection.
 | `--save-disk PATH` / `--save-disk-b` / `--save-disk-c` / `--save-disk-d` | write that drive's image out at exit |
 | `--write-protect LETTERS` | mount those drives read-only, e.g. `--write-protect ab` |
 | `--cartridge PATH` | attach a byte stream to the port $0F cartridge slot (e.g. a SESAM dongle stream) |
+| `--serial-out PATH` \| `-` | attach a device to the serial/printer port and write what it receives there |
 | `--phosphor green` \| `white` | which screen colours `--dump-screen` renders in; the same table the GUI uses |
 | `--type STRING` / `--type-after MS` / `--type-at MS:STRING` | scripted keystrokes via the queue |
 | `--push-at MS:STRING` | keystrokes via the live ring — the same path a GUI keypress takes |
@@ -422,6 +424,12 @@ scripted runs, probing, and disk-image inspection.
 `P2500_TRACE_FROM` / `P2500_TRACE_TO` (environment variables) give a
 bounded per-step instruction trace.
 
+`ADDR` is hex, 1–4 digits: `01BF`, `$01BF`, `0x01BF` and `01BFh` all mean
+the same address, and anything else is refused with an error naming the
+flag. Quote a `$` from the shell — unquoted, `$01BF` reaches the emulator
+as `bash1BF` or `BF`. Breakpoints and `--count` match the PC only, not
+the bank: an address the IPL EPROM also executes fires in ROM first.
+
 Every run ends with a `Host speed:` line — the emulated-to-wall-clock
 ratio and the instruction rate the host managed.
 
@@ -431,6 +439,26 @@ boot), but write access to it is marked unavailable until a warm boot
 (Ctrl-C) clears the flag. That is the DPB's `CKS` of 16 doing its job —
 these drives are checksummed as removable media, so BDOS notices the
 directory changed under it.
+
+## The serial line and the beeper
+
+The CPU card bit-bangs its serial/printer line out of port `$04` bit 7,
+and the emulator decodes it by timing the line's own edges — so CBIOS's
+printer output (1200 baud by default) and any program that drives the
+port itself decode alike, at whatever rate they use. Decoded text is
+logged as `[serial]` (the CLI's stderr, the GUI's log panel).
+
+With nothing attached, the transmit handshake (port `$05` bit 6) reads
+*busy*, and CBIOS holds its output — which is what an unplugged printer
+does. `--serial-out PATH` plugs a device in: the handshake reads ready and
+every received byte is written to `PATH` (`-` for stdout). So
+`--serial-out lst.txt` and a Ctrl-P at the `A>` prompt prints the session.
+
+The same port's bit 5 is where BEL (`$07`) goes: CBIOS pulses it from its
+control-code table. What turns that into a sound on a real machine is not
+known yet, so nothing is synthesised; each burst of activity is reported as
+a `[beeper]` line instead; a pulse, or a tone with its frequency and
+length.
 
 ## Writing to disk
 

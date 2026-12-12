@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 /*
- * Keyboard input (port $06) and serial transmit (port $04).
+ * Keyboard input (port $06). Serial transmit (port $04) is in serial.h.
  *
  * Port $06 is the keyboard, and it really is byte-wide: CBIOS's CTC
  * channel-3 ISR ($ED2D, read out of a live RAM dump) does a single
@@ -36,10 +36,6 @@ extern "C" {
  * initialisation (the loop at $ED02), so anything already queued is
  * discarded. Holding the first keystroke back reproduces "the user waited
  * for the prompt" without the model needing to know what a prompt is.
- *
- * Port $04 writes are captured verbatim - a view of the serial line, which
- * for a machine with video output is not where CONOUT goes (see
- * --dump-vram).
  */
 
 typedef struct {
@@ -77,15 +73,6 @@ uint8_t p2500_keyboard_in(P2500Keyboard *kb);  /* port $06 */
  * host is not draining it. */
 void p2500_keyboard_push(P2500Keyboard *kb, uint8_t byte);
 
-typedef struct {
-    /* Diagnostics sink, pointed at the machine's own by p2500_init().
-     * NULL is fine - the messages are simply discarded. */
-    const P2500Log *log;
-    bool verbose; /* echo each transmitted byte as it is sent */
-} P2500Serial;
-
-void p2500_serial_init(P2500Serial *s);
-void p2500_serial_out(P2500Serial *s, uint8_t value); /* port $04 */
 
 #ifdef __cplusplus
 }

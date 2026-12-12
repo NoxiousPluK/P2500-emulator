@@ -342,6 +342,44 @@ static MatchKind parse_match_line(const char *line, uint32_t *addr,
                                   char *label, size_t labellen,
                                   bool *malformed);
 
+/* One hex address, with the `$` or `0x` prefix this project's own reports
+ * and symbol files use: advances *p past it and returns the digit count
+ * (0 if there were none, more than 4 if it does not fit). */
+static int scan_addr(const char **p, unsigned *out)
+{
+    const char *q = *p;
+    if (*q == '$') q++;
+    else if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+    unsigned v = 0;
+    int digits = 0;
+    for (; *q; q++, digits++) {
+        int nib;
+        if (*q >= '0' && *q <= '9') nib = *q - '0';
+        else if (*q >= 'a' && *q <= 'f') nib = *q - 'a' + 10;
+        else if (*q >= 'A' && *q <= 'F') nib = *q - 'A' + 10;
+        else break;
+        v = v * 16u + (unsigned)nib;
+    }
+    *p = q;
+    *out = v;
+    return digits;
+}
+
+bool p2500_parse_addr(const char *s, uint16_t *out)
+{
+    if (!s) return false;
+    const char *p = s;
+    unsigned v = 0;
+    int digits = scan_addr(&p, &v);
+    /* Assembler style, `01BFh`, but only without a prefix: `$01BFh` is a typo. */
+    if ((*p == 'h' || *p == 'H') && p[1] == '\0' && s[0] != '$' &&
+        !(s[0] == '0' && (s[1] == 'x' || s[1] == 'X')))
+        p++;
+    if (digits < 1 || digits > 4 || *p) return false;
+    *out = (uint16_t)v;
+    return true;
+}
+
 static int parse_sym_line(char *line, uint16_t *addr, char **name)
 {
     char *hash = strpbrk(line, "#;");
@@ -350,18 +388,8 @@ static int parse_sym_line(char *line, uint16_t *addr, char **name)
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (!*p) return 0;
 
-    if (*p == '$') p++;
-    else if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
     unsigned v = 0;
-    int digits = 0;
-    for (; *p; p++, digits++) {
-        int nib;
-        if (*p >= '0' && *p <= '9') nib = *p - '0';
-        else if (*p >= 'a' && *p <= 'f') nib = *p - 'a' + 10;
-        else if (*p >= 'A' && *p <= 'F') nib = *p - 'A' + 10;
-        else break;
-        v = v * 16u + (unsigned)nib;
-    }
+    int digits = scan_addr((const char **)&p, &v);
     if (digits < 1 || digits > 4) return -1;
 
     /* The separator is required: `E200SELDSK` is a typo, not a 4-digit
@@ -958,7 +986,7 @@ int p2500_debug_topic_lines(const P2500Machine *m, P2500DebugTopic topic)
     case P2500_DBG_FDC:   return fdc_lines(m);
     case P2500_DBG_CRTC:  return 6;
     case P2500_DBG_VIDEO: return 5;
-    case P2500_DBG_MISC:  return 6;
+    case P2500_DBG_MISC:  return 8;
     default: return 0;
     }
 }
@@ -1266,8 +1294,23 @@ static void line_misc(const P2500Machine *m, int line,
             VAL("level %d, %u of %u T-states into the phase", m->clock_strobe_level,
                 m->clock_strobe_phase, P2500_CPU_HZ / P2500_CLOCK_TICK_HZ);
             break;
-    default: LBL("serial lines (port $05)");
-             VAL("RXD=%d  TX-ready=%d", m->serial_rxd, m->serial_tx_ready);
+    case 5: LBL("serial lines (port $05)");
+            VAL("RXD=%d  TX busy=%d (%s)", m->serial_rxd, !m->serial_device_ready,
+                m->serial_device_ready ? "device attached" : "nothing attached");
+            break;
+    case 6: LBL("serial out (port $04 bit 7)");
+            VAL("%lu byte(s) decoded, bit period %lu T (~%lu baud), %lu framing error(s)",
+                m->serial.bytes, m->serial.period,
+                m->serial.period ? P2500_CPU_HZ / m->serial.period : 0ul,
+                m->serial.framing_errors);
+            break;
+    default: LBL("beeper line (port $04 bit 5)");
+             if (m->serial.beep_last_hz)
+                 VAL("%lu event(s), last a ~%lu Hz tone for %lu ms",
+                     m->serial.beep_events, m->serial.beep_last_hz, m->serial.beep_last_ms);
+             else
+                 VAL("%lu event(s), %lu edge(s), level %d",
+                     m->serial.beep_events, m->serial.beep_edges, m->serial.beep_level);
              break;
     }
 }

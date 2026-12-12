@@ -175,12 +175,12 @@ static uint8_t port_in(z80 *cpu, uint8_t port) {
     case 0x05: {
         /* Serial input lines. CBIOS's CTC channel-1 receive
          * ISR samples bit 7 once per bit cell ($F6A9: IN A,($05) / RLA),
-         * and its channel-0 transmit ISR gates on bit 6 ($F5AD: IN A,($05)
-         * / BIT 6,A). Everything else reads back as a pulled-up 1 until
-         * something is traced reading it. */
+         * and its channel-0 transmit ISR sends only while bit 6 reads 0
+         * ($F5AD: IN A,($05) / BIT 6,A / JR Z). Everything else reads back
+         * as a pulled-up 1 until something is traced reading it. */
         uint8_t v = 0xFF;
         if (!m->serial_rxd) v &= (uint8_t)~(1u << P2500_PORT05_RXD_BIT);
-        if (!m->serial_tx_ready) v &= (uint8_t)~(1u << P2500_PORT05_TX_READY_BIT);
+        if (m->serial_device_ready) v &= (uint8_t)~(1u << P2500_PORT05_TX_BUSY_BIT);
         return v;
     }
     case 0x06:
@@ -225,7 +225,7 @@ static void port_out(z80 *cpu, uint8_t port, uint8_t value) {
         p2500_ctc_write(&m->ctc, port, value);
         break;
     case 0x04:
-        p2500_serial_out(&m->serial, value);
+        p2500_serial_out(&m->serial, value, m->cpu.cyc);
         break;
     case 0x05:
         m->bank = value;
@@ -343,7 +343,7 @@ void p2500_init(P2500Machine *m) {
     p2500_intctl_init(&m->intctl);
     m->int_offered = -1;
     m->serial_rxd = true;      /* idle mark - nothing plugged into the serial port */
-    m->serial_tx_ready = true; /* handshake input idles asserted */
+    m->serial_device_ready = false; /* nothing attached: bit 6 reads BUSY */
 
     p2500_cartridge_init(&m->cartridge, NULL, 0);
 
@@ -369,7 +369,7 @@ void p2500_init(P2500Machine *m) {
     m->ctc.interrupt_userdata = m;
 
     p2500_keyboard_init(&m->keyboard, NULL, 0);
-    p2500_serial_init(&m->serial);
+    p2500_serial_init(&m->serial, P2500_CPU_HZ);
 
     /* Every device writes its diagnostics through the machine's one sink.
      * Pointed here rather than copied so p2500_set_log()
@@ -411,6 +411,8 @@ void p2500_attachments_save(const P2500Machine *m, P2500Attachments *a) {
     a->verbose_unknown_ports = m->verbose_unknown_ports;
     a->fdc_verbose = m->fdc.verbose;
     a->serial_verbose = m->serial.verbose;
+    a->serial_log_decoded = m->serial.log_decoded;
+    a->serial_device_ready = m->serial_device_ready;
     a->log = m->log;
 }
 
@@ -429,6 +431,8 @@ void p2500_attachments_restore(P2500Machine *m, const P2500Attachments *a) {
     m->verbose_unknown_ports = a->verbose_unknown_ports;
     m->fdc.verbose = a->fdc_verbose;
     m->serial.verbose = a->serial_verbose;
+    m->serial.log_decoded = a->serial_log_decoded;
+    m->serial_device_ready = a->serial_device_ready;
     m->log = a->log;
 }
 
@@ -525,6 +529,7 @@ void p2500_step(P2500Machine *m) {
     p2500_ctc_set_clk_trg(&m->ctc, P2500_CTC_SERIAL_RX_CHANNEL, m->serial_rxd);
     advance_clock_strobe(m, elapsed);
     advance_keyboard_strobe(m, elapsed);
+    p2500_serial_poll(&m->serial, m->cpu.cyc);
 
     /* Offer the chain's winner to the core. Re-offer if a higher-priority
      * device has since asked, or withdraw if the offered one gave up: the

@@ -68,6 +68,12 @@
 #               beside a native one, and -Werror=format on the project's
 #               own code but not on the vendored ImGui. Read out of make's
 #               real recipes, without compiling anything.
+#   29.Serial- port $04 decoded off its own edges: CBIOS's printer echo at
+#               1200 baud, gated by the port $05 bit 6 handshake; HWTEST
+#               V100's report at 9600 (when the research tree is beside
+#               it); and BEL reaching the beeper line, bit 5.
+#   30.Addr   - every ADDR flag takes $, 0x and h spellings and refuses
+#               anything else, instead of reading it as $0000 (T105).
 #   24.Cartpath- and the whole path end to end: the manufacturer's own
 #               P2490 BASIC probe must print back the exact key fed in
 #               through --cartridge, say NO SESAM for an empty slot, and
@@ -150,7 +156,7 @@ SECTIONS='1:sesam 1b:banner 1c:reset 2:ipl 3:cpm 4:dir 4a:driveb 4b:swap 4c:game
 5:banktrip 6:render 7:gui 8:debug 9:log 10:cpmbuild 11:graphics 12:demos
 13:speed 14:eot 15:rewind 16:symbols 17:drives 18:derived 19:images
 20:sysinfo 21:lamps 22:cart 23:write 24:cartpath 25:ini 26:prefs
-27:geometry 28:build'
+27:geometry 28:build 29:serial 30:addr'
 
 usage() {
     cat <<USAGE
@@ -3165,6 +3171,122 @@ else fail "ImGui is compiled with -Werror: $imgui"; fi
 if grep -q 'x86_64-w64-mingw32-gcc' build.sh && grep -q 'make MINGW=1' build.sh; then
     pass "build.sh cross-builds when the mingw toolchain is on PATH"
 else fail "build.sh no longer runs the Windows cross build"; fi
+}
+
+sec_29() {
+echo "== 29. The serial line and the beeper: port \$04 decoded by its own edges (T28, T103, T104)"
+
+# --- CBIOS's printer path: Ctrl-P echoes the console to LST: -------------
+# Port $05 bit 6 reads BUSY with nothing attached, and CBIOS holds its
+# output while it does - so the same run with and without --serial-out
+# must differ, or the handshake is not what gates it.
+if [ ! -f "$DISK" ]; then echo "  SKIP  $DISK not present"; else
+    $EMU --disk "$DISK" --type '\x10DIR\r' --type-after 3000 --max-steps 60000000 \
+         --no-stuck-detect --speed unlimited --serial-out "$TMP/lst.txt" \
+         >"$TMP/lst.log" 2>&1
+    missing=
+    for f in PIP SYSGEN SYSCBI SYSLOAD SYSPBI SYSCPM; do
+        grep -q "$f " "$TMP/lst.txt" 2>/dev/null || missing="$missing $f"
+    done
+    if [ -z "$missing" ]; then pass "Ctrl-P DIR prints the directory to the attached device"
+    else fail "printer output is missing:$missing"; fi
+    if grep -q '^\[serial\] A: PIP ' "$TMP/lst.log"; then
+        pass "and the decoded text is logged as [serial]"
+    else fail "no [serial] line for the printed directory"; fi
+    per=$(sed -n 's/^Serial line.*bit period \([0-9]*\) T-states.*/\1/p' "$TMP/lst.log")
+    ferr=$(sed -n 's/^Serial line.* \([0-9]*\) framing error.*/\1/p' "$TMP/lst.log")
+    if [ -n "$per" ] && [ "$per" -ge 3270 ] && [ "$per" -le 3400 ] && [ "$ferr" = 0 ]; then
+        pass "measured off the line: CBIOS's 1200 baud ($per T-states a bit), no framing errors"
+    else fail "bit period '$per', framing errors '$ferr' (want ~3333 and 0)"; fi
+
+    $EMU --disk "$DISK" --type '\x10DIR\r' --type-after 3000 --max-steps 60000000 \
+         --no-stuck-detect --speed unlimited >"$TMP/lst_busy.log" 2>&1
+    if ! grep -q '^Serial line' "$TMP/lst_busy.log" && ! grep -q '^\[serial\]' "$TMP/lst_busy.log"; then
+        pass "with nothing attached the handshake reads BUSY and nothing is sent"
+    else fail "output went out with no device attached - the handshake is not gating it"; fi
+fi
+
+# --- HWTEST V100: a third party's diagnostic, reporting over the line -----
+# Not shipped with the emulator (it is PAW's, not ours); the research tree
+# holds it, and P2500_HWTEST points anywhere else.
+HWTEST=${P2500_HWTEST:-../../software/hwtest-v100/HWTEST_V100.BIN}
+if [ ! -f "$HWTEST" ]; then echo "  SKIP  HWTEST V100 not present (set P2500_HWTEST)"; else
+    $EMU --rom "$HWTEST" --max-steps 60000000 --no-stuck-detect --speed unlimited \
+         --serial-out "$TMP/hw.txt" >"$TMP/hw.log" 2>&1
+    if grep -q 'P2500 IPL RAM-Testprogramm fuer CPU-Board' "$TMP/hw.txt"; then
+        pass "HWTEST's banner decodes at its own 9600 baud"
+    else fail "no HWTEST banner on the line"; fi
+    nok=$(grep -c 'RAM Pattern hex = .. *bin = [01]* OK *Rotate \.\.\. OK *Xor \.\.\. *OK' "$TMP/hw.txt")
+    nbad=$(grep -c -i 'error\|fehler' "$TMP/hw.txt")
+    if [ "$nok" -ge 3 ] && [ "$nbad" -eq 0 ]; then
+        pass "and it passes the emulator's RAM: $nok pattern(s) OK, no errors"
+    else fail "HWTEST: $nok passing pattern line(s), $nbad error line(s)"; fi
+    hz=$(sed -n 's/^\[beeper\] port \$04 bit 5: tone, ~\([0-9]*\) Hz.*/\1/p' "$TMP/hw.log" | head -1)
+    if [ -n "$hz" ] && [ "$hz" -ge 3600 ] && [ "$hz" -le 4000 ]; then
+        pass "its start-up beep is a ~$hz Hz square wave on port \$04 bit 5"
+    else fail "no HWTEST tone on the beeper line (got '$hz')"; fi
+fi
+
+# --- BEL: CBIOS's control-code table sends \$07 to \$EFEB ------------------
+if [ ! -f "$DISK" ] || [ ! -f disks/P25TEST.raw ] || ! command -v python3 >/dev/null 2>&1; then
+    echo "  SKIP  needs $DISK, disks/P25TEST.raw and python3"
+else
+    mkdir -p "$TMP/bel"
+    python3 tools/cpm_extract.py disks/P25TEST.raw "$TMP/bel" --quiet >/dev/null 2>&1
+    printf '10 PRINT "BEL";CHR$(7);\r\n20 FOR I=1 TO 300:NEXT\r\n30 PRINT CHR$(7);" DONE"\r\n40 SYSTEM\r\n' \
+        >"$TMP/bel/BELTEST.BAS"
+    if ! python3 tools/cpm_build.py "$TMP/bel.raw" "$TMP/bel/MBASIC.COM" \
+            "$TMP/bel/BELTEST.BAS:BELTEST.BAS" --boot-from "$DISK" >"$TMP/bel_build.log" 2>&1; then
+        fail "could not build the BEL probe disk"
+    else
+        $EMU --disk "$TMP/bel.raw" --max-steps 25000000 --speed unlimited \
+             --type-at '4000:MBASIC BELTEST\r' >"$TMP/bel.log" 2>&1
+        # The first BEL raises the line and leaves it high; the second
+        # drops and re-raises it. Two events, three edges - and the pulse
+        # is all the firmware does: no tone, no duration.
+        if grep -q '^Beeper line (port \$04 bit 5): 2 event(s), 3 edge(s)' "$TMP/bel.log"; then
+            pass "two PRINT CHR\$(7) are two beeper events on port \$04 bit 5"
+        else fail "BEL did not reach port \$04 bit 5 as expected: $(grep '^Beeper' "$TMP/bel.log")"; fi
+    fi
+fi
+}
+
+sec_30() {
+echo "== 30. Address arguments: one strict parser for every ADDR flag (T105)"
+# The IPL's cold-boot entry is $0100, reached at step 1, so every accepted
+# spelling must stop there - and step 0 (reset PC) is what a misparse to
+# $0000 used to look like.
+for a in '$0100' '0x0100' '0100h' '100'; do
+    $EMU --break "$a" --max-steps 1000 >"$TMP/addr.log" 2>&1
+    if grep -q '^Stopped after 1 steps: --break reached' "$TMP/addr.log"; then
+        pass "--break '$a' is \$0100"
+    else fail "--break '$a': $(grep '^Stopped' "$TMP/addr.log")"; fi
+done
+# What an unquoted $0100 becomes in bash and zsh, plus typos.
+for a in 'bash100' '' '$0100h' '12345' 'G00' '0x'; do
+    if $EMU --break "$a" --max-steps 1000 >"$TMP/addr.log" 2>&1; then
+        fail "--break '$a' was accepted"
+    elif grep -q "not an address" "$TMP/addr.log"; then
+        pass "--break '$a' is refused, naming the flag"
+    else fail "--break '$a' failed without saying why"; fi
+done
+for f in --count --peek --watch --disasm --poke --symbol --step-over --back-to; do
+    case $f in
+        --peek|--poke|--symbol) arg='bash100:00' ;;
+        *) arg='bash100' ;;
+    esac
+    if ! $EMU "$f" "$arg" --max-steps 10 >"$TMP/addr.log" 2>&1 &&
+       grep -q "^$f: 'bash100' is not an address" "$TMP/addr.log"; then
+        pass "$f refuses a bad address too"
+    else fail "$f accepted '$arg'"; fi
+done
+if [ -x ./p2500-gui ]; then
+    if SDL_VIDEODRIVER=dummy ./p2500-gui --break 'bash100' --frames 1 >"$TMP/addr_gui.log" 2>&1; then
+        fail "p2500-gui accepted --break 'bash100'"
+    elif grep -q "not an address" "$TMP/addr_gui.log"; then
+        pass "and so does p2500-gui"
+    else fail "p2500-gui refused --break 'bash100' without saying why"; fi
+fi
 }
 
 ran=0

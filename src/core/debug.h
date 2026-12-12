@@ -145,6 +145,13 @@ void p2500_debug_init(P2500Debug *d);
  * rather than duplicating it. */
 int p2500_debug_add_watch(P2500Debug *d, uint16_t addr, uint16_t len);
 int p2500_debug_add_count(P2500Debug *d, uint16_t addr);
+/* Parse a whole command-line address: 1-4 hex digits, optionally `$`- or
+ * `0x`-prefixed or `h`-suffixed, and nothing else. False for anything
+ * that is not exactly that - including the empty string a shell leaves
+ * behind when `$01BF` was not quoted - so a typo is an error instead of a
+ * silent $0000 (T105). */
+bool p2500_parse_addr(const char *s, uint16_t *out);
+
 int p2500_debug_add_break(P2500Debug *d, uint16_t addr);
 
 /* Remove by index, closing the gap. */

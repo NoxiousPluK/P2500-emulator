@@ -11,6 +11,7 @@
 #include "dma.h"
 #include "ctc.h"
 #include "keyboard.h"
+#include "serial.h"
 #include "intctl.h"
 #include "log.h"
 
@@ -29,25 +30,23 @@ extern "C" {
  *   $00-$03  Z80A-CTC, one channel per port (HWTEST V100) -
  *            not touched by the IPL, needed once CP/M's CBIOS starts
  *            bit-banging the keyboard/printer serial lines against it
- *   $04      serial TX data bit (write; CBIOS bit-bangs it against CTC
- *            channel 0 - see ctc.h)
+ *   $04      CPU-card output latch: bit 7 serial/printer TXD (inverted),
+ *            bit 5 the beeper line - see serial.h
  *   $06      keyboard byte (read-only, one whole byte per CTC channel-3
  *            strobe - see keyboard.h)
- *   $05      write: bank select ($07 normal, $0F EPROM-out/RAM-in, $00
- *            video RAM window at $8000-$BFFF - the video-bank distinction
- *            isn't modeled yet)
+ *   $05      write: bank select - bit 3 EPROM out, bits 0-2 the
+ *            $8000-$BFFF window (see P2500_BANK_VIDEO_MASK below)
  *            read:  serial input lines. Bit 7 is RXD, sampled once per bit
- *            cell by the CTC channel-1 receive ISR; bit 6 is a transmit
- *            handshake/ready input the channel-0 transmit ISR waits on
- *            before shifting a byte out. See ctc.h.
+ *            cell by the CTC channel-1 receive ISR; bit 6 is the transmit
+ *            handshake, which CBIOS reads as BUSY when high. See ctc.h.
  *   $08/$09  MC6845 CRTC (index/data)
  *   $0F      Cartridge slot (dongle / bootable-cartridge probe - SESAM is
  *            its best-documented use)
+ *   $0A      video attribute latch (low nibble) and graphics mode (bit 6)
  *   $10/$11  Z80A-PIO data registers (Port A/B)
  *   $12/$13  Z80A-PIO control registers (Port A/B)
  *   $14/$15  uPD765 FDC (main status / data)
  *   $16      Z80A-DMA register-load stream
- *   $0A      diagnostic/POST latch, logged only
  */
 
 #define P2500_RAM_SIZE 0x10000
@@ -124,9 +123,14 @@ extern "C" {
  * needing to know when the machine started listening. */
 #define P2500_KEYSTROKE_HZ 100u
 
-/* Which bits of port $05 read back as what. */
+/* Which bits of port $05 read back as what. Bit 6 is the transmit
+ * handshake, and its sense was read off CBIOS's transmit ISR rather than
+ * assumed: $F5AD "IN A,($05) / BIT 6,A / JR Z,send" - so 0 lets a byte go
+ * out and 1 holds it (until $F72D's timeout runs out). It reads 1 with
+ * nothing attached, which is why the printer path sat silent until
+ * something was attached to it (--serial-out). */
 #define P2500_PORT05_RXD_BIT 7
-#define P2500_PORT05_TX_READY_BIT 6
+#define P2500_PORT05_TX_BUSY_BIT 6
 
 /* Which CTC channel each external strobe is wired to - see ctc.h for the
  * evidence behind each one. */
@@ -183,11 +187,12 @@ typedef struct {
     P2500IntCtl intctl;
     int int_offered;
 
-    /* Serial input lines read back on port $05. Idle high:
-     * RXD marking, and the transmit handshake asserting "ready", which is
-     * what an unplugged line with a pull-up looks like. */
+    /* Serial input lines read back on port $05. RXD idles high (MARK).
+     * `serial_device_ready` is whether something is attached to the
+     * transmit side and accepting: false (the default, nothing plugged in)
+     * reads bit 6 as 1, BUSY, and CBIOS holds its output. */
     bool serial_rxd;
-    bool serial_tx_ready;
+    bool serial_device_ready;
 
     /* CTC channel 2's assumed 50 Hz strobe (see P2500_CLOCK_TICK_HZ). */
     uint32_t clock_strobe_phase;
@@ -252,6 +257,8 @@ typedef struct {
     bool verbose_unknown_ports;
     bool fdc_verbose;
     bool serial_verbose;
+    bool serial_log_decoded;
+    bool serial_device_ready; /* a device plugged into the serial port */
     P2500Log log;
 } P2500Attachments;
 
@@ -280,9 +287,9 @@ bool p2500_video_window_selected(const P2500Machine *m);
 /* True for any port-$05 value this emulator cannot account for. Bits 0-2
  * select the $8000-$BFFF window and only "all set" (main DRAM) and "all
  * clear" (video DRAM) have ever been observed; the other six combinations
- * are unaccounted for and are where the video card's attribute plane most
- * likely lives. Such a write is currently routed to main DRAM,
- * which would be silently wrong - so it is counted and logged instead. */
+ * are unaccounted for (the attribute plane turned out to be reached
+ * through port $0A instead). Such a write is routed to main DRAM, which
+ * would be silently wrong - so it is counted and logged instead. */
 bool p2500_bank_is_unknown(const P2500Machine *m);
 
 #ifdef __cplusplus

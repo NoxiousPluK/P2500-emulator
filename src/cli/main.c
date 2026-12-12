@@ -167,11 +167,30 @@ static uint8_t *read_whole_file(const char *path, size_t *out_size) {
     return buf;
 }
 
+/* Copy whatever the serial line has decoded since last time. */
+static void drain_serial(const P2500Machine *m, FILE *out, unsigned long *seen) {
+    uint8_t buf[512];
+    size_t n;
+    while ((n = p2500_serial_drain(&m->serial, seen, buf, sizeof buf)) > 0)
+        fwrite(buf, 1, n, out);
+}
+
+/* An address argument, strictly: see p2500_parse_addr. The message names
+ * the flag, because "$01BF" unquoted reaches us as "bash1BF" or "BF" and
+ * the user has no other way to see what went wrong (T105). */
+static bool addr_arg(const char *flag, const char *s, uint16_t *out) {
+    if (p2500_parse_addr(s, out)) return true;
+    fprintf(stderr, "%s: '%s' is not an address - want 1-4 hex digits, "
+                    "optionally $ or 0x (quote a $ from the shell)\n", flag, s);
+    return false;
+}
+
 /* Printed on request (--help, to stdout, exit 0) and on a bad argument (to
  * stderr, exit 1) - one text, so the two can never drift apart. */
 static void usage(FILE *out, const char *argv0) {
     fprintf(out, "usage: %s [--rom path] [--disk path] [--disk-b path] [--disk-c path]\n"
-                 "  [--charrom path] [--cartridge path]\n"
+                 "  [--disk-d path] [--disks A,B,C,D]\n"
+                 "  [--charrom path] [--cartridge path] [--serial-out path|-]\n"
                  "  [--dump-vram path] [--dump-vram-attr path] [--dump-screen file.ppm]\n"
                  "  [--phosphor green|white]\n"
                  "  [--dump-ram path]\n"
@@ -194,7 +213,13 @@ static void usage(FILE *out, const char *argv0) {
                  "at exit, and --write-protect ab mounts those drives read-only, which\n"
                  "the guest sees as the write-protect tab (SENSE DRIVE STATUS reports\n"
                  "WP, a write terminates with NW).\n"
-                 "\nAddresses are hex. Symbol files are one `ADDR NAME` per line;\n"
+                 "\n--serial-out attaches a device to the serial/printer port: the\n"
+                 "transmit handshake (port $05 bit 6) reads ready, and every byte\n"
+                 "decoded off the line (port $04 bit 7, any baud rate) is written to\n"
+                 "the file, or to stdout for '-'. Decoded text is logged as [serial]\n"
+                 "either way; with nothing attached CBIOS holds printer output.\n"
+                 "\nAddresses are hex, 1-4 digits, optionally $01BF, 0x01BF or 01BFh\n"
+                 "(quote a $ from the shell). Symbol files are one `ADDR NAME` per line;\n"
                  "symbols/ shipped files name the IPL, CP/M's CBIOS and P25K_G's.\n"
                  "`--symbols auto` picks the one whose fingerprint matches the\n"
                  "build that is actually running.\n", argv0);
@@ -206,6 +231,7 @@ int main(int argc, char **argv) {
     const char *rom_path = "roms/ipl.bin";
     const char *disk_paths[P2500_FDC_MAX_DRIVES] = {0};
     const char *cart_path = NULL;
+    const char *serial_out_path = NULL;
     const char *vram_dump_path = NULL;
     const char *vram_attr_dump_path = NULL;
     const char *screen_dump_path = NULL;
@@ -416,7 +442,7 @@ int main(int argc, char **argv) {
             char *colon = strchr(arg, ':');
             if (!colon) { fprintf(stderr, "bad --peek syntax, want ADDR:LEN (hex addr)\n"); return 1; }
             *colon = '\0';
-            peeks[num_peeks].addr = (uint16_t)strtoul(arg, NULL, 16);
+            if (!addr_arg("--peek", arg, &peeks[num_peeks].addr)) return 1;
             peeks[num_peeks].len = (uint16_t)strtoul(colon + 1, NULL, 0);
             num_peeks++;
         }
@@ -440,6 +466,7 @@ int main(int argc, char **argv) {
             }
         }
         else if (!strcmp(argv[i], "--sysinfo")) dump_sysinfo = true;
+        else if (!strcmp(argv[i], "--serial-out") && i + 1 < argc) serial_out_path = argv[++i];
         else if (!strcmp(argv[i], "--swap-at") && i + 1 < argc) {
             if (num_swaps >= MAX_SWAPS) { fprintf(stderr, "too many --swap-at args\n"); return 1; }
             char *arg = argv[++i];
@@ -478,19 +505,24 @@ int main(int argc, char **argv) {
             char *arg = argv[++i];
             char *colon = strchr(arg, ':');
             if (colon) *colon = '\0';
-            uint16_t addr = (uint16_t)strtoul(arg, NULL, 16);
+            uint16_t addr;
+            if (!addr_arg(stop ? "--watch-break" : "--watch", arg, &addr)) return 1;
             uint16_t len = colon ? (uint16_t)strtoul(colon + 1, NULL, 0) : 1;
             int w = p2500_debug_add_watch(&dbg, addr, len);
             if (w < 0) { fprintf(stderr, "too many --watch args\n"); return 1; }
             if (stop) dbg.watch[w].stop = true;
         }
         else if (!strcmp(argv[i], "--count") && i + 1 < argc) {
-            if (p2500_debug_add_count(&dbg, (uint16_t)strtoul(argv[++i], NULL, 16)) < 0) {
+            uint16_t addr;
+            if (!addr_arg("--count", argv[++i], &addr)) return 1;
+            if (p2500_debug_add_count(&dbg, addr) < 0) {
                 fprintf(stderr, "too many --count args\n"); return 1;
             }
         }
         else if (!strcmp(argv[i], "--break") && i + 1 < argc) {
-            if (p2500_debug_add_break(&dbg, (uint16_t)strtoul(argv[++i], NULL, 16)) < 0) {
+            uint16_t addr;
+            if (!addr_arg("--break", argv[++i], &addr)) return 1;
+            if (p2500_debug_add_break(&dbg, addr) < 0) {
                 fprintf(stderr, "too many --break args\n"); return 1;
             }
         }
@@ -500,8 +532,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--seek") && i + 1 < argc)
             seek_to = (long)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--back-to-break")) back_to_break = true;
-        else if (!strcmp(argv[i], "--back-to") && i + 1 < argc)
-            back_to_pc = (long)strtoul(argv[++i], NULL, 16);
+        else if (!strcmp(argv[i], "--back-to") && i + 1 < argc) {
+            uint16_t addr;
+            if (!addr_arg("--back-to", argv[++i], &addr)) return 1;
+            back_to_pc = addr;
+        }
         else if (!strcmp(argv[i], "--verify-rewind") && i + 1 < argc)
             verify_rewind = (long)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--symbols") && i + 1 < argc &&
@@ -528,13 +563,16 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "bad --symbol syntax, want ADDR:NAME\n"); return 1;
             }
             *colon = '\0';
-            if (p2500_debug_add_symbol(&dbg, (uint16_t)strtoul(arg, NULL, 16),
-                                       colon + 1) < 0) {
+            uint16_t addr;
+            if (!addr_arg("--symbol", arg, &addr)) return 1;
+            if (p2500_debug_add_symbol(&dbg, addr, colon + 1) < 0) {
                 fprintf(stderr, "too many --symbol args\n"); return 1;
             }
         }
         else if (!strcmp(argv[i], "--step-over") && i + 1 < argc) {
-            step_over_addr = (long)strtoul(argv[++i], NULL, 16);
+            uint16_t addr;
+            if (!addr_arg("--step-over", argv[++i], &addr)) return 1;
+            step_over_addr = addr;
             if (p2500_debug_add_break(&dbg, (uint16_t)step_over_addr) < 0) {
                 fprintf(stderr, "too many breakpoints for --step-over\n"); return 1;
             }
@@ -544,7 +582,8 @@ int main(int argc, char **argv) {
             if (num_disasms >= MAX_DISASM) { fprintf(stderr, "too many --disasm args\n"); return 1; }
             char *arg = argv[++i];
             char *colon = strchr(arg, ':');
-            disasms[num_disasms].addr = (uint16_t)strtoul(arg, NULL, 16);
+            if (colon) *colon = '\0';
+            if (!addr_arg("--disasm", arg, &disasms[num_disasms].addr)) return 1;
             disasms[num_disasms].count = colon ? (unsigned)strtoul(colon + 1, NULL, 0) : 16;
             if (disasms[num_disasms].count == 0) disasms[num_disasms].count = 1;
             num_disasms++;
@@ -555,10 +594,17 @@ int main(int argc, char **argv) {
             char *colon = strchr(arg, ':');
             if (!colon) { fprintf(stderr, "bad --poke syntax, want ADDR:HEXBYTES\n"); return 1; }
             *colon = '\0';
-            pokes[num_pokes].addr = (uint16_t)strtoul(arg, NULL, 16);
+            if (!addr_arg("--poke", arg, &pokes[num_pokes].addr)) return 1;
             const char *hex = colon + 1;
             size_t n = strlen(hex) / 2;
-            for (size_t j = 0; j < n && j < sizeof(pokes[0].bytes); j++) {
+            bool hex_ok = n > 0 && strlen(hex) % 2 == 0 && n <= sizeof(pokes[0].bytes);
+            for (const char *h = hex; hex_ok && *h; h++) hex_ok = isxdigit((unsigned char)*h);
+            if (!hex_ok) {
+                fprintf(stderr, "--poke: '%s' is not an even run of hex digits (at most %zu bytes)\n",
+                        hex, sizeof(pokes[0].bytes));
+                return 1;
+            }
+            for (size_t j = 0; j < n; j++) {
                 char byte_str[3] = {hex[j * 2], hex[j * 2 + 1], 0};
                 pokes[num_pokes].bytes[j] = (uint8_t)strtoul(byte_str, NULL, 16);
             }
@@ -627,7 +673,19 @@ int main(int argc, char **argv) {
     m.ctc.verbose = verbose_io;
     m.cartridge.verbose = verbose_io;
     m.keyboard.verbose = verbose_io;
-    m.serial.verbose = true; /* always show console TX - it's this project's only view of program output */
+    m.serial.verbose = verbose_io;
+    m.serial.log_decoded = true; /* decoded serial/printer text: the only view of output that does not go to the screen */
+
+    /* --serial-out: something is plugged into the serial/printer port. */
+    FILE *serial_out = NULL;
+    unsigned long serial_seen = 0;
+    if (serial_out_path) {
+        serial_out = strcmp(serial_out_path, "-") ? fopen(serial_out_path, "wb") : stdout;
+        if (!serial_out) { fprintf(stderr, "cannot open --serial-out %s\n", serial_out_path); return 1; }
+        m.serial_device_ready = true;
+        printf("Serial/printer port: device attached, output to %s\n",
+               serial_out == stdout ? "stdout" : serial_out_path);
+    }
 
     for (int sw = 0; sw < num_swaps; sw++) {
         swaps[sw].buf = read_whole_file(swaps[sw].path, &swaps[sw].size);
@@ -866,8 +924,10 @@ int main(int argc, char **argv) {
          * that instruction's T-states, and then offers the interrupt daisy
          * chain's winner to the CPU core - see machine.c and intctl.h. */
         p2500_step(&m);
+        if (serial_out && (step & 4095u) == 0) drain_serial(&m, serial_out, &serial_seen);
     }
     if (step >= max_steps && !stop_reason) stop_reason = "hit max-steps";
+    if (serial_out) drain_serial(&m, serial_out, &serial_seen);
 
     printf("\nStopped after %lu steps: %s\n", step, stop_reason);
 
@@ -983,6 +1043,13 @@ int main(int argc, char **argv) {
     }
     if (m.cartridge.reads || m.cartridge.writes)
         printf("Cartridge port $0F: %lu read(s), %lu write(s)\n", m.cartridge.reads, m.cartridge.writes);
+    if (m.serial.bytes || m.serial.framing_errors)
+        printf("Serial line (port $04 bit 7): %lu byte(s) decoded, bit period %lu T-states "
+               "(~%lu baud), %lu framing error(s)\n", m.serial.bytes, m.serial.period,
+               m.serial.period ? P2500_CPU_HZ / m.serial.period : 0ul, m.serial.framing_errors);
+    if (m.serial.beep_events || m.serial.beep_active)
+        printf("Beeper line (port $04 bit 5): %lu event(s), %lu edge(s)\n",
+               m.serial.beep_events + (m.serial.beep_active ? 1u : 0u), m.serial.beep_edges);
     {
         int any = 0;
         for (int pn = 0; pn < 256; pn++)
@@ -1215,5 +1282,14 @@ int main(int argc, char **argv) {
 
     free(cart_buf);
     p2500_history_destroy(hist);
+    if (serial_out) {
+        /* A frame still in flight when the run stopped: let the line go
+         * idle so it decodes. Done last, because it moves the machine past
+         * where every report above describes it. */
+        p2500_serial_poll(&m.serial, m.cpu.cyc + 2u * m.serial.idle);
+        drain_serial(&m, serial_out, &serial_seen);
+        if (serial_out != stdout) fclose(serial_out);
+        else fflush(stdout);
+    }
     return exit_status;
 }

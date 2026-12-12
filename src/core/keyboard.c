@@ -50,22 +50,3 @@ uint8_t p2500_keyboard_in(P2500Keyboard *kb) {
     }
     return 0xFF; /* idle - matches the "nothing plugged in" default this port already had */
 }
-
-void p2500_serial_init(P2500Serial *s) {
-    /* Re-initialising a device must not silently take its diagnostics
-     * away with it: a caller that swaps a keystroke queue in, as the
-     * CLI does, would otherwise lose every message the device had to
-     * make from then on - a silent drop, which is a failure mode worth
-     * guarding against explicitly. */
-    const P2500Log *log = s->log;
-    memset(s, 0, sizeof(*s));
-    s->log = log;
-}
-
-void p2500_serial_out(P2500Serial *s, uint8_t value) {
-    if (!s->verbose) return;
-    if (value >= 0x20 && value < 0x7F)
-        p2500_logf(s->log, P2500_LOG_TRACE, "tx", "'%c' ($%02X)", (char)value, value);
-    else
-        p2500_logf(s->log, P2500_LOG_TRACE, "tx", "$%02X", value);
-}

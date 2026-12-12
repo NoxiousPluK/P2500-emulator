@@ -5,7 +5,7 @@
 #
 # It also cross-builds the Windows binaries whenever the mingw-w64
 # toolchain is on PATH, for the reason recorded in
-# ../P2500-emulator-LLM-docs/windows-cross-build.md: the cross build used
+# the research tree's emulation/docs/windows-cross-build.md: the cross build used
 # to run only inside publish.sh, so every Windows breakage so far was
 # found while cutting a release rather than when the code was written.
 # Objects are segregated per toolchain (build/native, build/mingw), so

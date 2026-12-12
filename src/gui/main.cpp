@@ -262,6 +262,10 @@ struct App {
      * ROM file. `cart_buf` is kept even while ejected, so the right-click
      * toggle can restore it without the user retyping/reloading. */
     uint8_t *cart_buf;
+    /* --serial-out: a device on the serial/printer port, and how much of
+     * the decoded stream has been written to it. */
+    FILE *serial_out;
+    unsigned long serial_seen;
     size_t cart_buf_len;
     char cart_name[64];           /* basename if loaded from a file; empty = manual key */
     bool cart_inserted;
@@ -1955,6 +1959,15 @@ static bool parse_display_env(const char *env, int *aspect, int *snap, int *phos
     return ok;
 }
 
+/* An address flag, strictly - see p2500_parse_addr (T105). */
+static bool gui_addr_arg(const char *flag, const char *s, uint16_t *out)
+{
+    if (p2500_parse_addr(s, out)) return true;
+    SDL_Log("%s: '%s' is not an address - want 1-4 hex digits, optionally $ or 0x "
+            "(quote a $ from the shell)", flag, s);
+    return false;
+}
+
 /* One usage text for both callers: --help prints it to stdout and exits 0,
  * a bad argument prints it to stderr and exits 1. */
 static void usage(FILE *out)
@@ -1975,7 +1988,7 @@ static void usage(FILE *out)
                  "                 [--ui-type FRAME:TEXT ...]\n"
                  "                 [--break ADDR ...] [--watch ADDR ...]\n"
                  "                 [--watch-break ADDR ...]\n"
-                 "                 [--symbols FILE ...] [--help]\n"
+                 "                 [--symbols FILE ...] [--serial-out path|-] [--help]\n"
                  "\nThe screen is drawn 4:3 with smooth scaling by default, which is\n"
                  "what the machine's own monitor looked like; --aspect square gives\n"
                  "1:1 dots and --snap on holds every dot to a whole number of\n"
@@ -1993,8 +2006,13 @@ static void usage(FILE *out)
                  "disks and the cartridge key are deliberately NOT remembered.\n"
                  "\nWith no --symbols, the shipped symbols/*.sym are matched against\n"
                  "the running build by fingerprint and the one that fits is loaded.\n"
-                 "\nAddresses are hex. Symbol files are one `ADDR NAME` per line;\n"
-                 "symbols/ipl.sym and symbols/cpm.sym ship with the emulator.\n");
+                 "\n--serial-out attaches a device to the serial/printer port, so the\n"
+                 "transmit handshake reads ready, and writes every byte decoded off\n"
+                 "the line to the file ('-' for stdout). Decoded text and beeper\n"
+                 "events always appear in the log panel.\n"
+                 "\nAddresses are hex, 1-4 digits, optionally $01BF, 0x01BF or 01BFh\n"
+                 "(quote a $ from the shell). Symbol files are one `ADDR NAME` per\n"
+                 "line; symbols/ipl.sym and symbols/cpm.sym ship with the emulator.\n");
 }
 
 /* The five debugger panels, in the order prefs.cpp stores them, rendered
@@ -2138,6 +2156,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     int npush = 0;
     const char *panels_arg = NULL;
     bool verbose_devices = false;
+    const char *serial_out_path = NULL;
     struct { unsigned long at_frame; int x, y, button; } mouse_script[MAX_PUSHES];
     int mouse_steps = 0;
     struct { unsigned long at_frame; const char *text; } ui_type_script[MAX_PUSHES];
@@ -2305,12 +2324,16 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
             }
             symfiles[nsymfile++] = argv[++i];
         }
-        else if (!strcmp(argv[i], "--break") && i + 1 < argc && nbreak < MAX_PUSHES)
-            break_at[nbreak++] = (uint16_t)strtoul(argv[++i], NULL, 16);
-        else if (!strcmp(argv[i], "--watch") && i + 1 < argc && nwatch < MAX_PUSHES)
-            watch_at[nwatch++] = (uint16_t)strtoul(argv[++i], NULL, 16);
-        else if (!strcmp(argv[i], "--watch-break") && i + 1 < argc && nwbreak < MAX_PUSHES)
-            wbreak_at[nwbreak++] = (uint16_t)strtoul(argv[++i], NULL, 16);
+        else if (!strcmp(argv[i], "--break") && i + 1 < argc && nbreak < MAX_PUSHES) {
+            if (!gui_addr_arg("--break", argv[++i], &break_at[nbreak++])) return SDL_APP_FAILURE;
+        }
+        else if (!strcmp(argv[i], "--watch") && i + 1 < argc && nwatch < MAX_PUSHES) {
+            if (!gui_addr_arg("--watch", argv[++i], &watch_at[nwatch++])) return SDL_APP_FAILURE;
+        }
+        else if (!strcmp(argv[i], "--watch-break") && i + 1 < argc && nwbreak < MAX_PUSHES) {
+            if (!gui_addr_arg("--watch-break", argv[++i], &wbreak_at[nwbreak++])) return SDL_APP_FAILURE;
+        }
+        else if (!strcmp(argv[i], "--serial-out") && i + 1 < argc) serial_out_path = argv[++i];
         else if (!strcmp(argv[i], "--push-at") && i + 1 < argc && npush < MAX_PUSHES) {
             char *arg = argv[++i], *colon = strchr(arg, ':');
             if (!colon) { SDL_Log("bad --push-at, want MS:STRING"); return SDL_APP_FAILURE; }
@@ -2505,6 +2528,17 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     if (!app->has_ui) SDL_Log("ImGui backend init failed; running without a UI");
 
     p2500_set_log(&app->m, p2500_panels_log_sink, &app->panels);
+    /* Decoded serial/printer text and beeper events go to the log panel
+     * whether or not anything is attached to receive them. */
+    app->m.serial.log_decoded = true;
+    if (serial_out_path) {
+        app->serial_out = strcmp(serial_out_path, "-") ? fopen(serial_out_path, "wb") : stdout;
+        if (!app->serial_out) {
+            SDL_Log("cannot open --serial-out %s", serial_out_path);
+            return SDL_APP_FAILURE;
+        }
+        app->m.serial_device_ready = true;
+    }
     p2500_debug_init(&app->dbg);
     app->dbg.on_watch = gui_watch;
     app->dbg.userdata = &app->panels;
@@ -2673,6 +2707,14 @@ SDL_AppResult SDL_AppIterate(void *appstate)
         app->m.cartridge.verbose = v;
         app->m.keyboard.verbose = v;
         app->m.intctl.verbose = v;
+        app->m.serial.verbose = v;
+    }
+    if (app->serial_out) {
+        uint8_t buf[512];
+        size_t n;
+        while ((n = p2500_serial_drain(&app->m.serial, &app->serial_seen, buf, sizeof buf)) > 0)
+            fwrite(buf, 1, n, app->serial_out);
+        fflush(app->serial_out);
     }
 
     if (SDL_GetAtomicInt(&app->disk_pending)) {
@@ -2967,6 +3009,7 @@ void SDL_AppQuit(void *appstate, SDL_AppResult)
     free(app->fb);
     for (unsigned u = 0; u < P2500_FDC_MAX_DRIVES; u++) free(app->disk[u]);
     free(app->cart_buf);
+    if (app->serial_out && app->serial_out != stdout) fclose(app->serial_out);
     p2500_history_destroy(app->hist);
     delete app;
 }
